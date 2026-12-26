@@ -1,0 +1,333 @@
+// The public API: what was written comes back, reads are few, and damage is reported.
+from "std" import String, Vec, Option, Result, format, isNan, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std/str/chars" import hexValue
+from "v1" import V1
+from "../src/index" import Block, ColumnError, ColumnType, Memory, Segment, SegmentWriter, Source, Value, describe, openSegment
+
+/// Counts the reads and their bytes.
+class Counted {
+    data: *String
+    reads: i32
+    bytes: usize
+    fn init(self, data: *String) {
+        self.data = data
+        self.reads = 0
+        self.bytes = 0
+    }
+}
+impl Source for Counted {
+    fn read(self, offset: u64, n: usize, out: *String) -> Result<bool, String> {
+        self.reads++
+        self.bytes += n
+        local memory = Memory(self.data)
+        return memory.read(offset, n, out)
+    }
+}
+
+fn open(bytes: *String) -> Segment {
+    local source = Memory(bytes)
+    return openSegment(source, bytes.length() as u64).unwrap()
+}
+
+/// The next number of a fixed sequence (xorshift), so that every run tests the same.
+fn next(state: *u64) -> u64 {
+    *state = *state ^ *state << 13
+    *state = *state ^ *state >> 7
+    *state = *state ^ *state << 17
+    return *state
+}
+
+/// What row `row` holds in column `column`, or nothing; the writer and the check ask the same function.
+fn cell(column: usize, row: usize) -> Option<Value> {
+    local state = (row as u64 + 1) * 0x9E3779B97F4A7C15 ^ (column as u64 + 1) * 0xC2B2AE3D27D4EB4F
+    local r = next(&state)
+    if column >= 4 && r % 8 < column as u64 - 3 { return Option.None }          // columns 4 to 7 have nulls
+    r = next(&state)
+    switch column % 4 {
+        case 0 { return Option.Some(Value.Int(column == 0 ? row as i64 * 1000 + (r % 7) as i64 : r as i64)) }
+        case 1 { return Option.Some(Value.Float((r % 100000) as f64 / 8.0 - 1000.0)) }
+        case 2 { return Option.Some(Value.Bool(r % 3 == 0)) }
+        default { return Option.Some(Value.Text(column == 3 ? format("text {}", r % 20) : String((r % 60) as usize, (r >> 8) as u8))) }
+    }
+}
+
+fn kindOf(column: usize) -> ColumnType {
+    switch column % 4 {
+        case 0 { return ColumnType.Int }
+        case 1 { return ColumnType.Float }
+        case 2 { return ColumnType.Bool }
+        default { return ColumnType.Text }
+    }
+}
+
+const COLUMNS: usize = 8
+
+fn written(rows: usize, groupRows: usize, level: i32) -> String {
+    local w = SegmentWriter()
+    w.groupRows = groupRows
+    w.level = level
+    for column in 0..COLUMNS {
+        local name = format("c{}", column)
+        if column % 4 == 3 { w.idColumn(&name) } else { w.column(&name, kindOf(column)) }
+    }
+    for row in 0..rows {
+        for column in 0..COLUMNS {
+            switch cell(column, row) {
+                case Option.Some(value) {
+                    switch value {
+                        case Value.Int(v) { w.setInt(column, v) }
+                        case Value.Float(v) { w.setFloat(column, v) }
+                        case Value.Bool(v) { w.setBool(column, v) }
+                        case Value.Text(v) { w.setText(column, &v) }
+                    }
+                }
+                case Option.None { }
+            }
+        }
+        w.endRow()
+    }
+    return w.finish()
+}
+
+fn same(a: *Option<Value>, b: *Option<Value>) -> bool {
+    switch *a {
+        case Option.None { return b.isNone() }
+        case Option.Some(x) {
+            switch *b {
+                case Option.None { return false }
+                case Option.Some(y) { return sameValue(&x, &y) }
+            }
+        }
+    }
+}
+
+fn sameValue(a: *Value, b: *Value) -> bool {
+    switch *a {
+        case Value.Int(x) { switch *b { case Value.Int(y) { return x == y } default { return false } } }
+        case Value.Float(x) { switch *b { case Value.Float(y) { return x == y } default { return false } } }
+        case Value.Bool(x) { switch *b { case Value.Bool(y) { return x == y } default { return false } } }
+        case Value.Text(x) { switch *b { case Value.Text(y) { return x.equals(&y) } default { return false } } }
+    }
+}
+
+/// Compares every value, and that neither bounds nor filters rule out what is there.
+fn check(t: *T, bytes: *String, rows: usize) {
+    local source = Memory(bytes)
+    local segment = open(bytes)
+    expectEq(t, segment.rows() as i64, rows as i64)
+    expectEq(t, segment.columnCount() as i64, COLUMNS as i64)
+    local wrong = 0
+    for column in 0..COLUMNS {
+        local blocks = segment.readBlocks(source, column, 0, segment.groupCount()).unwrap()
+        local filtered = kindOf(column) == ColumnType.Text
+        local blooms = segment.readBlooms(source, filtered ? column : 3).unwrap().unwrap()
+        local row: usize = 0
+        for block, group in blocks {
+            for i in 0..segment.groupRows(group) {
+                local want = cell(column, row)
+                local got = block.value(i)
+                if !same(&want, &got) { wrong++ }
+                if want.isSome() && !segment.mayMatch(column, group, &want, &want) { wrong++ }
+                if filtered && want.isSome() && !blooms.mayContain(group, &String(block.textAt(i))) { wrong++ }
+                row++
+            }
+        }
+        expectEq(t, row as i64, rows as i64)
+    }
+    expectEq(t, wrong, 0)
+}
+
+fn everythingComesBack(t: *T) {
+    for rows in [0 as usize, 1, 2, 99, 100, 101, 1000] {
+        check(t, &written(*rows, 100, 0), *rows)
+        check(t, &written(*rows, 100, 6), *rows)
+    }
+    check(t, &written(3000, 100000, 1), 3000)
+}
+
+fn oldSegments(t: *T) {
+    local bytes = String()
+    local high = -1
+    for c in V1 {
+        local digit = hexValue(c)
+        if digit < 0 { continue }       // a line break
+        if high < 0 { high = digit } else {
+            bytes.push((high * 16 + digit) as u8)
+            high = -1
+        }
+    }
+    check(t, &bytes, 60)
+}
+
+fn lateColumns(t: *T) {
+    local w = SegmentWriter()
+    w.groupRows = 2
+    local a = w.column(&String("v"), ColumnType.Int)
+    for i in 0 as i64..3 {
+        w.setInt(a, i)
+        w.endRow()
+    }
+    local b = w.column(&String("v"), ColumnType.Text)
+    expectTrue(t, a != b)
+    w.setText(b, &String("late"))
+    w.endRow()
+    local bytes = w.finish()
+    local segment = open(&bytes)
+    expectEq(t, segment.find(&String("v"), ColumnType.Text).unwrap() as i64, b as i64)
+    expectTrue(t, segment.find(&String("v"), ColumnType.Bool).isNone())
+    expectEq(t, segment.nulls(b, 0) as i64, 2)
+    local source = Memory(&bytes)
+    local blocks = segment.readBlocks(source, b, 0, 2).unwrap()
+    expectTrue(t, blocks.get(0).isNull(1) && blocks.get(1).isNull(0) && !blocks.get(1).isNull(1))
+    expectTrue(t, blocks.get(1).textAt(1) == "late")
+    expectTrue(t, blocks.get(1).entryOf(0).isNone())
+
+    // The writer starts again.
+    expectEq(t, w.rows() as i64, 0)
+    local empty = w.finish()
+    expectEq(t, open(&empty).columnCount() as i64, 0)
+}
+
+fn readsAreFew(t: *T) {
+    local bytes = written(1000, 100, 6)
+    local source = Counted(&bytes)
+    local segment = openSegment(source, bytes.length() as u64).unwrap()
+    expectEq(t, source.reads, 1)
+    source.bytes = 0
+    segment.readBlocks(source, 3, 2, 5).unwrap()
+    expectEq(t, source.reads, 2)
+    expectEq(t, source.bytes as i64, segment.blockBytes(3, 2, 5) as i64)
+    expectTrue(t, source.bytes < bytes.length() / 10)
+    expectTrue(t, segment.readBlooms(source, 0).unwrap().isNone())
+    expectEq(t, source.reads, 2)
+
+    // Many columns and groups: the footer does not fit into the first read.
+    local w = SegmentWriter()
+    w.groupRows = 1
+    for i in 0..300 { w.column(&format("column {}", i), ColumnType.Int) }
+    for row in 0 as i64..30 {
+        for i in 0 as usize..300 { w.setInt(i, row) }
+        w.endRow()
+    }
+    local wide = w.finish()
+    local counted = Counted(&wide)
+    local many = openSegment(counted, wide.length() as u64).unwrap()
+    expectEq(t, counted.reads, 2)
+    expectEq(t, many.readBlocks(counted, 299, 29, 1).unwrap().get(0).intAt(0), 29)
+}
+
+fn boundsRuleOut(t: *T) {
+    local bytes = written(1000, 100, 6)
+    local segment = open(&bytes)
+    local low: Option<Value> = Option.Some(Value.Int(250000))
+    local high: Option<Value> = Option.Some(Value.Int(310000))
+    local open_: Option<Value> = Option.None
+    local hits = String()
+    for group in 0..segment.groupCount() { if segment.mayMatch(0, group, &low, &high) { hits.append(format("{} ", group)) } }
+    expectEqStr(t, hits.asStr(), "2 3 ")
+    expectTrue(t, segment.mayMatch(0, 9, &low, &open_))
+    expectFalse(t, segment.mayMatch(0, 9, &open_, &high))
+    local source = Memory(&bytes)
+    local blooms = segment.readBlooms(source, 3).unwrap().unwrap()
+    expectFalse(t, blooms.mayContain(0, &String("text 20")))
+}
+
+/// Every damaged byte behind the head must be found by reading everything, and no damage may panic.
+fn damageIsFound(t: *T) {
+    local bytes = written(60, 25, 6)
+    local missed = 0
+    for i in 8..bytes.length() {
+        local bent = bytes.clone()
+        bent.ptr[i] = bent.ptr[i] ^ 0x10
+        if readsAll(&bent) { missed++ }
+    }
+    expectEq(t, missed, 0)
+    for n in 0..bytes.length() { if readsAll(&bytes.slice(0, n)) { missed++ } }
+    expectEq(t, missed, 0)
+    expectTrue(t, readsAll(&bytes))
+}
+
+fn readsAll(bytes: *String) -> bool {
+    local source = Memory(bytes)
+    local opened = openSegment(source, bytes.length() as u64)
+    if opened.isErr() { return false }
+    local segment = opened.unwrap()
+    for column in 0..segment.columnCount() {
+        if segment.readBlocks(source, column, 0, segment.groupCount()).isErr() { return false }
+        if segment.readBlooms(source, column).isErr() { return false }
+    }
+    return true
+}
+
+fn failuresHaveTexts(t: *T) {
+    local bytes = written(10, 10, 6)
+    expectTrue(t, reason(&bytes, bytes.length() as u64 + 1).startsWith("cannot read the segment: only "))
+    expectEqStr(t, reason(&String(100, b'x'), 100).asStr(), "not a segment")
+    expectEqStr(t, reason(&String("short"), 5).asStr(), "not a segment")
+    local newer = bytes.clone()
+    newer.ptr[newer.length() - 8] = 9
+    expectEqStr(t, reason(&newer, newer.length() as u64).asStr(), "not supported: version 9 of the format")
+    local bent = bytes.clone()
+    bent.ptr[8] = bent.ptr[8] ^ 1
+    local source = Memory(&bent)
+    switch open(&bent).readBlocks(source, 0, 0, 1) {
+        case Result.Ok(blocks) { expectTrue(t, false) }
+        case Result.Err(e) { expectEqStr(t, describe(&e).asStr(), "corrupt segment: column `c0`, group 0: wrong checksum") }
+    }
+}
+
+fn reason(bytes: *String, size: u64) -> String {
+    local source = Memory(bytes)
+    switch openSegment(source, size) {
+        case Result.Ok(segment) { return String("opened") }
+        case Result.Err(e) { return describe(&e) }
+    }
+}
+
+/// Two segments become one, as a compaction does it.
+fn merging(t: *T) {
+    local w = SegmentWriter()
+    w.groupRows = 64
+    for column in 0..COLUMNS { w.column(&format("c{}", column), kindOf(column)) }
+    local bytes = written(150, 40, 6)
+    for round in 0..2 {
+        local source = Memory(&bytes)
+        local segment = open(&bytes)
+        for group in 0..segment.groupCount() {
+            local blocks = Vec<Block>()
+            for column in 0..COLUMNS { blocks.push(segment.readBlocks(source, column, group, 1).unwrap().pop()) }
+            for row in 0..segment.groupRows(group) {
+                for column in 0..COLUMNS { w.copy(column, blocks.get(column), row) }
+                w.endRow()
+            }
+        }
+    }
+    local merged = w.finish()
+    local segment = open(&merged)
+    local source = Memory(&merged)
+    expectEq(t, segment.rows() as i64, 300)
+    local wrong = 0
+    for column in 0..COLUMNS {
+        local blocks = segment.readBlocks(source, column, 0, segment.groupCount()).unwrap()
+        for row in 0 as usize..300 {
+            local want = cell(column, row % 150)
+            local got = blocks.get(row / 64).value(row % 64)
+            if !same(&want, &got) { wrong++ }
+        }
+    }
+    expectEq(t, wrong, 0)
+}
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "gives back every value", everythingComesBack)
+    test(&s, "reads segments of version 0.1.0", oldSegments)
+    test(&s, "takes columns that come late", lateColumns)
+    test(&s, "reads little", readsAreFew)
+    test(&s, "rules out groups", boundsRuleOut)
+    test(&s, "finds damage", damageIsFound)
+    test(&s, "says what failed", failuresHaveTexts)
+    test(&s, "merges segments", merging)
+    return suiteRun(&s)
+}
