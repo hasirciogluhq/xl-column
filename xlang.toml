@@ -1,0 +1,6 @@
+[package]
+name = "xl-column"
+description = "Immutable column files with dictionaries, bit packing, min/max bounds and bloom filters"
+root = "src"
+
+[dependencies]
