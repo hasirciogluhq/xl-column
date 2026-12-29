@@ -1,5 +1,6 @@
 // A block: the values of one column in one group of rows, as bytes and decoded.
-from "std" import String, Vec, Option, Result, crc32c, deflate, inflateAt, format, assert
+from "std" import String, Vec, Option, Result, crc32c, format, assert
+from "github.com/hasirciogluhq/xl-compress" import Format, Inflater, Status, UNLIMITED, deflate, inflateSettings
 from "bits" import PADDING, Packer, packedSize, unpack
 from "cells" import Cells, noCells
 from "error" import ColumnError
@@ -219,6 +220,19 @@ export class Block {
     }
 }
 
+/// Appends what the raw DEFLATE stream `packed` holds, at most `limit` bytes. False when it is damaged or something follows it.
+fn unpackInto(out: *String, packed: str, limit: usize) -> bool {
+    local settings = inflateSettings(Format.Raw)
+    settings.limit = limit
+    local inflater = Inflater(settings)
+    // The footer says how large the block gets, and DEFLATE makes at most 1032 bytes out of one.
+    out.reserve(limit < packed.len * 1032 ? limit : packed.len * 1032)
+    switch inflater.read(packed, out, UNLIMITED) {
+        case Result.Ok(p) { return p.status == Status.Done && p.used == packed.len }
+        case Result.Err(_) { return false }
+    }
+}
+
 /// Decodes the block whose stored bytes start at `data[start]`. `place` names it in an error.
 export fn decodeBlock(kind: ColumnType, rows: usize, info: *BlockInfo, data: *String, start: usize, place: *String)
     -> Result<Block, ColumnError> {
@@ -234,10 +248,7 @@ export fn decodeBlock(kind: ColumnType, rows: usize, info: *BlockInfo, data: *St
     local c = Cursor.over(data, start, start + info.stored)
     local raw = String()
     if info.codec == Codec.Deflate {
-        local end: usize = 0
-        if inflateAt(data, start, &raw, info.raw, &end) != 0 || end != start + info.stored {
-            return Result.Err(corrupt(place, "compressed data"))
-        }
+        if !unpackInto(&raw, data.asStr()[start..start + info.stored], info.raw) { return Result.Err(corrupt(place, "compressed data")) }
         c = Cursor.over(&raw, 0, raw.length())
     }
     if c.end - c.at != info.raw { return Result.Err(corrupt(place, "wrong size")) }
